@@ -50,6 +50,11 @@ on:
         required: false
         default: 'Dockerfile'
         type: string
+      ECS_WAIT_MINUTES:
+        description: 'Minutes to wait for the new ECS deployment to finish (COMPLETED or FAILED). 0 = do not wait (previous behavior).'
+        required: false
+        default: 30
+        type: number
     secrets:
       DOPPLER_TOKEN:
         description: 'Doppler token'
@@ -131,5 +136,64 @@ jobs:
             type=gha,scope=${{ github.workflow }},mode=max
           
       - name: Update ECS service
+        id: ecs-update
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          SERVICE: ${{ vars.ECS_SERVICE_NAME || inputs.ECS_SERVICE_NAME }}
+          REGION: ${{ inputs.AWS_REGION }}
         run: |
-          aws ecs update-service --cluster ${{ vars.ECS_CLUSTER_NAME }} --service ${{ vars.ECS_SERVICE_NAME || inputs.ECS_SERVICE_NAME }} --force-new-deployment --region ${{ inputs.AWS_REGION }}
+          set -euo pipefail
+          DEPLOYMENT_ID=$(aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --force-new-deployment --region "$REGION" \
+            --query 'service.deployments[?status==`PRIMARY`] | [0].id' --output text)
+          echo "Deployment nuevo: $DEPLOYMENT_ID"
+          echo "deployment_id=$DEPLOYMENT_ID" >> "$GITHUB_OUTPUT"
+
+      # ECS puede revertir solo el deploy (circuit breaker) si las tareas nuevas no pasan el health check.
+      # Sin este paso, Actions marcaba "success" aunque PROD siguiera con la imagen anterior.
+      # No usa `aws ecs wait services-stable`: después de una vuelta atrás el servicio también queda estable.
+      - name: Wait for ECS deployment result
+        if: ${{ inputs.ECS_WAIT_MINUTES > 0 }}
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          SERVICE: ${{ vars.ECS_SERVICE_NAME || inputs.ECS_SERVICE_NAME }}
+          REGION: ${{ inputs.AWS_REGION }}
+          DEPLOYMENT_ID: ${{ steps.ecs-update.outputs.deployment_id }}
+          WAIT_MINUTES: ${{ inputs.ECS_WAIT_MINUTES }}
+          POLL_SECONDS: 15
+        run: |
+          set -euo pipefail
+          show_events() {
+            echo "Últimos eventos del servicio $SERVICE:"
+            aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --region "$REGION" \
+              --query 'services[0].events[0:10].[createdAt,message]' --output text || true
+          }
+          deadline=$((SECONDS + WAIT_MINUTES * 60))
+          last_failed=0
+          while true; do
+            read -r STATE RUNNING DESIRED FAILED < <(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" --region "$REGION" \
+              --query "services[0].deployments[?id=='$DEPLOYMENT_ID'] | [0].[rolloutState,runningCount,desiredCount,failedTasks]" --output text)
+            echo "$(date -u +%H:%M:%S) $DEPLOYMENT_ID: $STATE (corriendo $RUNNING de $DESIRED, tareas fallidas $FAILED)"
+            case "$STATE" in
+              COMPLETED)
+                echo "El deploy terminó bien: ECS dejó las tareas nuevas corriendo."
+                exit 0 ;;
+              FAILED)
+                show_events
+                echo "::error::ECS revirtió el deploy $DEPLOYMENT_ID: las tareas nuevas no arrancaron o no pasaron el health check. El servicio sigue con la versión anterior. Revisá los eventos de arriba y los logs de las tareas."
+                exit 1 ;;
+              None|"")
+                show_events
+                echo "::error::El deploy $DEPLOYMENT_ID ya no figura en el servicio: otro deploy lo reemplazó o ECS lo revirtió. Confirmá en ECS qué imagen está corriendo."
+                exit 1 ;;
+            esac
+            if [ "$FAILED" != "None" ] && [ "$FAILED" -gt "$last_failed" ]; then
+              echo "::warning::Hay $FAILED tarea(s) nueva(s) que fallaron. ECS sigue intentando; si se repite, va a revertir el deploy."
+              last_failed=$FAILED
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              show_events
+              echo "::error::El deploy $DEPLOYMENT_ID sigue en $STATE después de $WAIT_MINUTES minutos. No se sabe si quedó la versión nueva: revisá ECS antes de dar el deploy por bueno."
+              exit 1
+            fi
+            sleep "$POLL_SECONDS"
+          done
