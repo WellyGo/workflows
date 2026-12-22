@@ -58,7 +58,28 @@ jobs:
     environment:
       name: ${{ inputs.ENVIRONMENT }}
     runs-on: ubuntu-latest
+    # Un deploy por vez en cada rama del repo que llama: si corren dos juntos, queda publicado el que
+    # termina último, aunque sea un commit más viejo.
+    # Sin cancel-in-progress: cortaría la subida a S3 por la mitad.
+    # queue: max: sin esto, un run que entra a la fila cancela al que ya estaba esperando.
+    # El nombre del grupo tiene que ser distinto del que use el workflow que llama (wellygo-admin usa
+    # deploy-<ref>): si coinciden, el job espera a su propio run.
+    concurrency:
+      group: aws-s3-deploy-${{ github.ref }}
+      cancel-in-progress: false
+      queue: max
     steps:
+      - name: Check commit is the latest of the branch
+        # Va dentro del job, con la fila ya tomada: así también corre al relanzar solo este job.
+        if: ${{ startsWith(github.ref, 'refs/heads/') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ultimo=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)
+          if [ "$ultimo" != "$GITHUB_SHA" ]; then
+            echo "::error::No se publica: $GITHUB_SHA ya no es el último commit de $GITHUB_REF_NAME. Para publicar, relanzá el run de $ultimo. Para volver atrás, hacé un revert."
+            exit 1
+          fi
       - uses: actions/checkout@v5
       - name: Detect package manager
         id: package-manager
